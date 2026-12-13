@@ -248,3 +248,84 @@ test('filterTodo：只留有事的仓库，且组内只留待办行', async () =
   assert.deepEqual(visible[0].items.map((item) => item.name), ['new-one'], '组内只剩待办行');
   assert.deepEqual(groups[0].items.map((item) => item.name), ['new-one', 'tdd', 'zzz'], '原分组数据不被修改');
 });
+
+/**
+ * 走树收集所有 <button> 元素本身（不像 renderText 那样只留文本），
+ * 这样才能检查 disabled / title 这类 props。
+ * @param {object} node 元素或子节点
+ * @returns {object[]} button 元素
+ */
+function collectButtons(node) {
+  if (node === null || node === undefined || typeof node !== 'object') return [];
+  if (Array.isArray(node)) return node.flatMap((child) => collectButtons(child));
+  if (typeof node.type === 'function') return collectButtons(node.type({ ...node.props, children: node.children }, {}));
+  const self = node.type === 'button' ? [node] : [];
+  return self.concat((node.children ?? []).flatMap((child) => collectButtons(child)));
+}
+
+/**
+ * 造一份 check 结果。
+ * @param {object} repo 唯一的仓库结果
+ * @returns {object} check 结果
+ */
+function deltaOf(repo) {
+  return {
+    ok: true,
+    checkedAt: '2026-10-10T00:00:00.000Z',
+    tokenSource: 'gh',
+    rateLimitText: '',
+    repos: [repo],
+    error: '',
+  };
+}
+
+test('未检查时「全部更新」按钮禁用，且写明先检查更新（不许默认重装全部技能）', async () => {
+  const { exports, React } = await loadClient();
+  const { component } = registerSection(exports);
+  const tree = component({ rpc: { call: () => Promise.resolve({ ok: true, value: {} }) } });
+  const bulk = collectButtons(tree).find((item) => String(item.children[0]).startsWith('全部更新'));
+  assert.ok(bulk, '「全部更新」按钮必须在');
+  assert.equal(bulk.props.disabled, true, '没检查过就不能点，否则会拿全部记账技能当目标');
+  assert.match(String(bulk.children[0]), /先检查/, '按钮文案要说明原因');
+  assert.match(String(bulk.props.title), /先检查/, '悬停提示也要说明原因');
+});
+
+test('updateAllModel：检查后有 N 个可更新时文案带 N、目标只含这些技能', async () => {
+  const { exports } = await loadClient();
+  const { buildGroups, updateAllModel } = exports.__internals;
+  const state = overviewOf([skillOf('tdd', 'a/b'), skillOf('zzz', 'a/b'), skillOf('local-one', '')]);
+  const delta = deltaOf({
+    source: 'a/b',
+    mode: 'api',
+    available: 3,
+    installed: 2,
+    newSkills: [],
+    updatable: [
+      { name: 'tdd', path: 'skills/tdd', installedHash: 'old', remoteHash: 'new' },
+      { name: 'zzz', path: 'skills/zzz', installedHash: 'old', remoteHash: 'new' },
+    ],
+    orphan: [],
+    error: '',
+  });
+  const model = updateAllModel(buildGroups(state, delta), delta);
+  assert.equal(model.disabled, false);
+  assert.equal(model.count, 2);
+  assert.deepEqual(model.targets, ['tdd', 'zzz'], '目标只取「可更新」项，不含其它已装技能');
+  assert.match(model.label, /2/, '按钮文案要带目标数量');
+});
+
+test('updateAllModel：检查后 0 个可更新时保持禁用；未检查时也没有目标', async () => {
+  const { exports } = await loadClient();
+  const { buildGroups, updateAllModel } = exports.__internals;
+  const state = overviewOf([skillOf('tdd', 'a/b')]);
+  const delta = deltaOf({ source: 'a/b', mode: 'api', available: 3, installed: 1, newSkills: [], updatable: [], orphan: [], error: '' });
+  const none = updateAllModel(buildGroups(state, delta), delta);
+  assert.equal(none.disabled, true, '没有可更新项就不能点');
+  assert.deepEqual(none.targets, []);
+  assert.equal(none.count, 0);
+
+  const unchecked = updateAllModel(buildGroups(state, null), null);
+  assert.equal(unchecked.disabled, true, '未检查时同样不能点');
+  assert.deepEqual(unchecked.targets, [], '未检查时目标必须为空，不能退回全部 managed 技能');
+  assert.match(unchecked.label, /先检查/);
+});

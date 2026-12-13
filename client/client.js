@@ -78,8 +78,8 @@ window.__ModuleLoader__.load({
 			return date.toISOString().slice(0, 10);
 		}
 
-		function button(style, onClick, disabled, text) {
-			return React.createElement('button', { type: 'button', style: disabled ? { ...style, opacity: 0.45, cursor: 'default' } : style, onClick, disabled }, text);
+		function button(style, onClick, disabled, text, title) {
+			return React.createElement('button', { type: 'button', style: disabled ? { ...style, opacity: 0.45, cursor: 'default' } : style, onClick, disabled, title }, text);
 		}
 
 		function badge(text, style, key) {
@@ -301,6 +301,32 @@ window.__ModuleLoader__.load({
 				.map((group) => ({ ...group, items: group.items.filter((item) => item.kind !== 'installed') }));
 		}
 
+		/**
+		 * 「全部更新」按钮的模型：目标只取检查结果里的「可更新」项，不碰其余的已装技能。
+		 *
+		 * 没检查过时（delta 为空）没有可信的目标集，所以按钮禁用并写明原因——
+		 * 否则一个按钮会把全部记账技能顺手重装一遍（本机 69 个），这不该是默认行为。
+		 * @param {object[]} groups buildGroups 的结果
+		 * @param {object | null} delta skillsPanel/check 的结果
+		 * @returns {{ targets: string[], count: number, disabled: boolean, label: string, reason: string }} 按钮模型
+		 */
+		function updateAllModel(groups, delta) {
+			const checked = delta !== null;
+			const targets = checked ? groups.flatMap((group) => group.updatable.map((item) => item.name)) : [];
+			const count = targets.length;
+			return {
+				targets,
+				count,
+				disabled: count === 0,
+				label: !checked
+					? '全部更新（先检查更新）'
+					: count === 0 ? '全部更新（0 个可更新）' : '全部更新（' + String(count) + ' 个可更新）',
+				reason: !checked
+					? '还没检查过。先检查更新（点上面的按钮），这里才会列出可更新的技能（不会默认重装全部技能）。'
+					: count === 0 ? '检查过了：当前没有可更新的技能。' : '只更新检查结果里标了「可更新」的 ' + String(count) + ' 个技能。',
+			};
+		}
+
 		function SkillsPanel(props) {
 			const rpc = props.rpc;
 			const call = (method, request) => rpc.call('/api', method, { args: { request } }).then(unwrap);
@@ -463,15 +489,23 @@ window.__ModuleLoader__.load({
 			const toggleGroup = (key) => setExpanded({ ...expanded, [key]: expanded[key] !== true });
 
 			const skills = state === null || !Array.isArray(state.skills) ? [] : state.skills;
-			const managed = skills.filter((item) => item.managed);
 			const totals = groups.reduce((sum, group) => ({
 				news: sum.news + group.news.length,
 				updatable: sum.updatable + group.updatable.length,
 				orphans: sum.orphans + group.orphans.length,
 			}), { news: 0, updatable: 0, orphans: 0 });
-			const updateAllTargets = delta === null ? managed.map((item) => item.name) : groups.flatMap((group) => group.updatable.map((item) => item.name));
+			// 未检查时按钮禁用：这时没有可信的目标集，不能拿全部记账技能当目标。
+			const updateAll = updateAllModel(groups, delta);
 			const repoCount = groups.filter((group) => !group.local).length;
 			const root = state === null ? '' : state.root;
+
+			/** 「全部更新」：只更新检查结果里标了「可更新」的技能；先确认再动手。 */
+			const onUpdateAll = () => {
+				if (updateAll.disabled) return;
+				if (typeof window !== 'undefined' && typeof window.confirm === 'function'
+					&& !window.confirm('更新 ' + String(updateAll.count) + ' 个可更新的技能？')) return;
+				runAction('update:*', { kind: 'update', source: '', name: '', skills: updateAll.targets }, '更新 ' + String(updateAll.count) + ' 个技能', updateAll.targets);
+			};
 
 			const renderPreview = (key) => {
 				const entry = open[key];
@@ -578,7 +612,7 @@ window.__ModuleLoader__.load({
 				),
 				React.createElement('div', { style: S.row },
 					button(S.primary, () => onCheck([]), busy !== '', busy.startsWith('check') ? '检查中…' : '检查更新'),
-					button(S.ghost, () => runAction('update:*', { kind: 'update', source: '', name: '', skills: updateAllTargets }, '更新 ' + String(updateAllTargets.length) + ' 个技能', updateAllTargets), busy !== '' || updateAllTargets.length === 0, '全部更新'),
+					button(S.ghost, onUpdateAll, busy !== '' || updateAll.disabled, updateAll.label, updateAll.reason),
 					button(S.ghost, toggleAll, visible.length === 0, allExpanded ? '全部折叠' : '全部展开'),
 					React.createElement('label', { style: S.check },
 						React.createElement('input', { type: 'checkbox', checked: todoOnly, onChange: (event) => setTodoOnly(event.target.checked) }),
@@ -689,7 +723,7 @@ window.__ModuleLoader__.load({
 		exports.inject = inject;
 		// 分组与筛选是这一页的核心逻辑，抽成纯函数导出，供离线冒烟测试直接喂假数据
 		// （宿主只读 apply / inject，这两个导出不影响加载）。
-		exports.__internals = { buildGroups, filterTodo, byName };
+		exports.__internals = { buildGroups, filterTodo, updateAllModel, byName };
 		return module.exports;
 	}
 });

@@ -10,7 +10,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
@@ -435,7 +435,7 @@ test('POST remove / update：动作与摘除规则', async () => {
   await handler(fakeReq({ url: '/dsh-agents-skills?tab=skills&check=1' }), fakeRes());
 
   const removed = fakeRes();
-  await handler(fakeReq({ method: 'POST', body: 'row=' + encodeURIComponent('remove||gone') }), removed);
+  await handler(fakeReq({ method: 'POST', body: 'row=' + encodeURIComponent('remove||gone') + '&confirm=remove' }), removed);
   assert.equal(removed.status, 303);
   assert.deepEqual(calls.action[0], { kind: 'remove', source: '', name: 'gone', skills: [] });
 
@@ -480,7 +480,7 @@ test('批量删除与批量更新：一次提交处理多行', async () => {
   const handler = createPageHandler(deps);
 
   const removed = fakeRes();
-  await handler(fakeReq({ method: 'POST', body: 'batch=remove&pick=' + encodeURIComponent('a/b|gone') + '&pick=' + encodeURIComponent('a/b|other') }), removed);
+  await handler(fakeReq({ method: 'POST', body: 'batch=remove&confirm=remove&pick=' + encodeURIComponent('a/b|gone') + '&pick=' + encodeURIComponent('a/b|other') }), removed);
   assert.equal(calls.action.length, 2, 'remove 一次只吃一个名字，逐个跑');
   assert.match(decodeURIComponent(removed.headers.location), /删除 2 个/);
 
@@ -538,7 +538,7 @@ test('POST 动作抛错时给出人话，不把异常丢给宿主', async () => 
   const { deps } = depsOf({ action: async () => { throw new Error('npx 不见了'); } });
   const handler = createPageHandler(deps);
   const res = fakeRes();
-  await handler(fakeReq({ method: 'POST', body: 'row=' + encodeURIComponent('remove||gone') }), res);
+  await handler(fakeReq({ method: 'POST', body: 'row=' + encodeURIComponent('remove||gone') + '&confirm=remove' }), res);
   assert.equal(res.status, 303);
   assert.match(decodeURIComponent(res.headers.location), /npx 不见了/);
 });
@@ -1633,4 +1633,359 @@ test('协议值语义不变：row / batch / pick / subscribe / check / tab / pic
   assert.match(repos, /name="source"/, 'subscribe 的参数名不变');
   const repo = (await renderPage('/dsh-agents-skills?tab=repo&repo=a%2Fb&check=1')).body;
   assert.match(repo, /name="back" value="\?tab=repo&amp;repo=a%2Fb"/, '子页 back 带 repo');
+});
+
+// ---------------------------------------------------------------------------
+// 交互层（client/page-ui.js）状态机：把服务端 serve 的那份源码放在微型 DOM 上真跑一遍。
+// 微型 DOM 只认交互层真正用到的钩子（details.fold / tr[data-name] / [data-live-filter]），
+// 所以这里验的是折叠与筛选的状态迁移，不验浏览器渲染（没有 jsdom 依赖可加）。
+// ---------------------------------------------------------------------------
+
+const RealFormData = FormData;
+
+/**
+ * 微型 DOM + 启动器：注入替身跑交互层 IIFE。
+ * @param {string} html 初始文档 HTML（用服务端真渲染的页面）
+ * @param {string} source 交互层源码
+ * @returns {object} 驱动器
+ */
+function runPageUi(html, source) {
+  const attrMap = (attrs) => Object.fromEntries([...attrs.matchAll(/([a-z-]+)="([^"]*)"/g)].map((match) => [match[1], match[2]]));
+  const foldsIn = (text) => [...text.matchAll(/<details class="fold"([^>]*)>([\s\S]*?)<\/details>/g)].map((match) => {
+    const attrs = attrMap(match[1]);
+    const summary = /<summary[^>]*>([\s\S]*?)<\/summary>/.exec(match[2]);
+    const rows = [...match[2].matchAll(/<tr[^>]*data-name="([^"]*)"/g)].map((row) => ({
+      name: row[1],
+      style: { display: '' },
+      getAttribute: (name) => (name === 'data-name' ? row[1] : null),
+    }));
+    return {
+      open: /\sopen(\s|$)/.test(match[1]),
+      style: { display: '' },
+      classList: { contains: (name) => name === 'fold' },
+      getAttribute: (name) => (Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null),
+      querySelector: (selector) => (selector === 'summary' && summary !== null ? { textContent: summary[1].replace(/<[^>]*>/g, '') } : null),
+      querySelectorAll: (selector) => (selector === 'tr[data-name]' ? rows : []),
+    };
+  });
+  const listeners = { document: {}, window: {} };
+  let bodyHtml = html;
+  let folds = foldsIn(html);
+  const filter = { value: '', closest: (selector) => (selector === '[data-live-filter]' ? filter : null) };
+  const pickCount = { textContent: '' }; // 批量条的计数位（0 勾选时的轻提示写在这里）
+  const documentShim = {
+    title: '',
+    currentScript: null,
+    addEventListener: (type, visit) => { (listeners.document[type] = listeners.document[type] ?? []).push(visit); },
+    querySelector: (selector) => (selector === '[data-live-filter]' ? filter : (selector === '[data-pick-count]' ? pickCount : null)),
+    querySelectorAll: (selector) => (selector === 'details.fold'
+      ? folds
+      : (selector === 'details.fold[data-fold]' ? folds.filter((fold) => fold.getAttribute('data-fold') !== null) : [])),
+    createElement: () => ({ type: '', name: '', value: '', setAttribute() {} }),
+    body: {
+      get innerHTML() { return bodyHtml; },
+      set innerHTML(value) { bodyHtml = value; folds = foldsIn(value); },
+    },
+  };
+  const state = { html };
+  const win = {
+    scrollY: 0,
+    scrollTo() {},
+    confirm: () => true,
+    addEventListener: (type, visit) => { (listeners.window[type] = listeners.window[type] ?? []).push(visit); },
+  };
+  const location = { href: 'http://localhost:3081/dsh-agents-skills?tab=skills', origin: 'http://localhost:3081', pathname: '/dsh-agents-skills', reload() {} };
+  const fetches = [];
+  const fetchShim = (url, options) => {
+    fetches.push({ url, options });
+    return Promise.resolve({ ok: true, url: state.url ?? location.href, text: () => Promise.resolve(state.html) });
+  };
+  const DOMParserShim = function () {
+    this.parseFromString = (text) => ({ title: 'T', body: { innerHTML: text } });
+  };
+  const FormDataShim = function (form) {
+    if (form && Array.isArray(form.__fields)) { this.forEach = (visit) => { for (const [key, value] of form.__fields) visit(value, key); }; return; }
+    return new RealFormData(form);
+  };
+  // 测试侧一次性启动（被测源码本身仍无动态求值 / 无 import）。
+  new Function('document', 'window', 'history', 'location', 'DOMParser', 'fetch', 'URLSearchParams', 'FormData', 'URL', source)(
+    documentShim, win, { pushState() {} }, location, DOMParserShim, fetchShim, URLSearchParams, FormDataShim, URL,
+  );
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const foldOf = (key) => folds.find((fold) => fold.getAttribute('data-fold') === key);
+  return {
+    fetches,
+    window: win,
+    fold: foldOf,
+    pickCount,
+    /** 模拟用户点折叠头：记状态发生在默认动作之前，之后浏览器才翻转。 */
+    toggle(key, open) {
+      const fold = foldOf(key);
+      fold.open = open !== true;
+      const target = { closest: (selector) => (selector === 'summary' ? { parentElement: fold } : null) };
+      for (const visit of listeners.document.click ?? []) visit({ type: 'click', button: 0, target });
+      fold.open = open === true;
+    },
+    /** 模拟在实时筛选框里输入。 */
+    type(value) {
+      filter.value = value;
+      for (const visit of listeners.document.input ?? []) visit({ type: 'input', target: filter });
+    },
+    /** 模拟 pjax 拉回一份新文档（popstate 路径）。 */
+    async popstate(nextHtml) {
+      state.html = nextHtml;
+      for (const visit of listeners.window.popstate ?? []) visit();
+      await settle();
+    },
+    /** 模拟表单提交事件。 */
+    submit(event) {
+      for (const visit of listeners.document.submit ?? []) visit(event);
+    },
+  };
+}
+
+test('（P1）pjax 只覆盖用户手动开合过的折叠键，其余保留新文档的服务端默认展开', async () => {
+  const source = (await renderPage('/dsh-agents-skills?asset=page-ui.js')).body;
+  // 旧文档：复现「待办→所有技能」回退后的坏状态——没有任何用户手动动作，全部折起。
+  const oldHtml = '<details class="fold" data-fold="a/b"><summary>a/b</summary><div class="body"></div></details>'
+    + '<details class="fold" data-fold="__local__"><summary>本地 · 未托管</summary><div class="body"></div></details>';
+  const page = runPageUi(oldHtml, source);
+  assert.equal(page.fold('a/b').open, false);
+
+  // pjax 换回服务端渲染的新文档：a/b 有待办 → 默认展开；__local__ 没有 → 默认折起。
+  const nextHtml = (await renderPage('/dsh-agents-skills?tab=skills&check=1')).body;
+  await page.popstate(nextHtml);
+  assert.equal(page.fold('a/b').open, true, '新文档的服务端默认展开必须保留（用旧集合整体覆盖会把它吃掉）');
+  assert.equal(page.fold('__local__').open, false, '没有待办的组照旧折起');
+
+  // 用户手动折起 a/b、手动展开 __local__，再换一次同一份文档：只覆盖这两个键。
+  page.toggle('a/b', false);
+  page.toggle('__local__', true);
+  await page.popstate(nextHtml);
+  assert.equal(page.fold('a/b').open, false, '手动折起的键被保留');
+  assert.equal(page.fold('__local__').open, true, '手动展开的键被保留');
+});
+
+test('（P1）实时筛选命中即展开命中的组，清空后还原', async () => {
+  const source = (await renderPage('/dsh-agents-skills?asset=page-ui.js')).body;
+  // 冷启动页：所有组默认折起——正是「筛了却一行都看不见」的现场。
+  const cold = (await renderPage('/dsh-agents-skills?tab=skills')).body;
+  const page = runPageUi(cold, source);
+  assert.equal(page.fold('a/b').open, false, '冷启动全折起');
+  assert.equal(page.fold('__local__').open, false);
+
+  page.type('mine');
+  assert.equal(page.fold('__local__').open, true, '命中的组自动展开');
+  assert.equal(page.fold('__local__').style.display, '', '命中的组显示');
+  assert.equal(page.fold('a/b').style.display, 'none', '没命中的组隐藏');
+
+  page.type('');
+  assert.equal(page.fold('__local__').open, false, '清空筛选后还原成展开前的折起状态');
+  assert.equal(page.fold('a/b').style.display, '', '被隐藏的组重新出现');
+  assert.equal(page.fold('__local__').style.display, '');
+});
+
+test('（P3）交互层拦一次 confirm()：取消一个字节都不发，确认后才补服务端要的标记', async () => {
+  const source = (await renderPage('/dsh-agents-skills?asset=page-ui.js')).body;
+  const html = (await renderPage('/dsh-agents-skills?tab=skills&check=1')).body;
+  const submitter = {
+    name: 'row',
+    value: 'remove|a/b|gone',
+    classList: { add() {}, remove() {} },
+    getAttribute: (name) => (name === 'data-confirm' ? '删除技能 gone？会移除本地技能目录，且不能撤销。' : null),
+  };
+  const makeForm = () => ({
+    __fields: [],
+    getAttribute: (name) => (name === 'method' ? 'post' : (name === 'action' ? '/dsh-agents-skills?tab=skills' : null)),
+    querySelector: () => null,
+    appendChild(node) { this.__fields.push([node.name, node.value]); },
+  });
+
+  const asked = [];
+  const cancelled = runPageUi(html, source);
+  cancelled.window.confirm = (message) => { asked.push(message); return false; };
+  const firstForm = makeForm();
+  const firstEvent = { target: firstForm, submitter, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+  cancelled.submit(firstEvent);
+  assert.deepEqual(asked, ['删除技能 gone？会移除本地技能目录，且不能撤销。'], '拦一次并喂服务端的文案');
+  assert.equal(firstEvent.defaultPrevented, true, '取消要吃掉这次提交');
+  assert.equal(cancelled.fetches.length, 0, '取消后一个请求都不发');
+  assert.deepEqual(firstForm.__fields, [], '取消时不补确认标记');
+
+  const confirmed = runPageUi(html, source);
+  confirmed.window.confirm = () => true;
+  const secondForm = makeForm();
+  const secondEvent = { target: secondForm, submitter, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+  confirmed.submit(secondEvent);
+  assert.deepEqual(secondForm.__fields, [['confirm', 'remove']], '确认后才补上服务端要的确认标记');
+  assert.equal(confirmed.fetches.length, 1, '确认后发一次 POST');
+  assert.match(String(confirmed.fetches[0].options.body), /confirm=remove/);
+  await new Promise((resolve) => setImmediate(resolve));
+});
+
+/** 批量条的表单替身：picks 决定「已勾选的行」。 */
+function batchFormOf(picks) {
+  return {
+    __fields: picks.map((pick) => ['pick', pick]),
+    getAttribute: (name) => (name === 'method' ? 'post' : (name === 'action' ? '/dsh-agents-skills?tab=skills' : null)),
+    querySelector: () => null,
+    querySelectorAll: (selector) => (selector === 'input[data-rowpick]:checked' ? picks : []),
+    appendChild(node) { this.__fields.push([node.name, node.value]); },
+  };
+}
+
+const BATCH_REMOVE_SUBMITTER = {
+  name: 'batch',
+  value: 'remove',
+  classList: { add() {}, remove() {} },
+  getAttribute: (name) => (name === 'data-confirm' ? '删除选中的技能？会移除本地技能目录，且不能撤销。' : null),
+};
+
+test('（N2）批量删除一个都没勾：不弹 confirm、不发请求，只在计数位给一句轻提示', async () => {
+  const source = (await renderPage('/dsh-agents-skills?asset=page-ui.js')).body;
+  const html = (await renderPage('/dsh-agents-skills?tab=skills&check=1')).body;
+  const asked = [];
+  const page = runPageUi(html, source);
+  page.window.confirm = (message) => { asked.push(message); return true; };
+  const form = batchFormOf([]);
+  const event = { target: form, submitter: BATCH_REMOVE_SUBMITTER, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+  page.submit(event);
+
+  assert.deepEqual(asked, [], '0 勾选时一个确认框都不弹');
+  assert.equal(event.defaultPrevented, true, '吃掉这次提交（不去打服务端）');
+  assert.equal(page.fetches.length, 0, '不发请求');
+  assert.deepEqual(form.__fields, [], '不补确认标记');
+  assert.equal(page.pickCount.textContent, '先勾选要删除的行', '计数位给一句轻提示');
+  await new Promise((resolve) => setImmediate(resolve));
+
+  // 单行「删除」的确认行为不能被这条分支带走：0 勾选的同一张表单上，行内删除照旧先问一次。
+  const rowEvent = { target: batchFormOf([]), submitter: { ...BATCH_REMOVE_SUBMITTER, name: 'row', value: 'remove|a/b|gone', getAttribute: () => '删除技能 gone？会移除本地技能目录，且不能撤销。' }, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+  page.window.confirm = (message) => { asked.push(message); return false; };
+  page.submit(rowEvent);
+  assert.deepEqual(asked, ['删除技能 gone？会移除本地技能目录，且不能撤销。'], '行内删除照旧弹一次');
+});
+
+test('（N2）批量删除至少勾了一行：弹一次 confirm，确认后照旧提交（带确认标记）', async () => {
+  const source = (await renderPage('/dsh-agents-skills?asset=page-ui.js')).body;
+  const html = (await renderPage('/dsh-agents-skills?tab=skills&check=1')).body;
+  const asked = [];
+  const page = runPageUi(html, source);
+  page.window.confirm = (message) => { asked.push(message); return true; };
+  const form = batchFormOf(['a/b|gone', 'a/b|other']);
+  const event = { target: form, submitter: BATCH_REMOVE_SUBMITTER, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+  page.submit(event);
+
+  assert.deepEqual(asked, ['删除选中的技能？会移除本地技能目录，且不能撤销。'], '勾了行就弹且只弹一次');
+  assert.equal(event.defaultPrevented, true);
+  assert.deepEqual(form.__fields, [['pick', 'a/b|gone'], ['pick', 'a/b|other'], ['confirm', 'remove']], '勾选行原样带上，并补确认标记');
+  assert.equal(page.fetches.length, 1, '确认后发一次 POST');
+  const body = String(page.fetches[0].options.body);
+  assert.match(body, /batch=remove/);
+  assert.match(body, /confirm=remove/);
+  assert.match(body, /pick=a%2Fb%7Cgone/);
+  assert.equal(page.pickCount.textContent, '勾选行后可批量操作', '有勾选时不写轻提示（计数由 syncBatch 维护）');
+  await new Promise((resolve) => setImmediate(resolve));
+});
+
+// ---------------------------------------------------------------------------
+// 删除确认（服务端兜底）：全部在临时目录 / 夹具上做，绝不碰 ~/.agents/skills。
+// ---------------------------------------------------------------------------
+
+/**
+ * 造一套删除夹具：临时技能目录 + 会把「删除」落到该目录上的替身 deps。
+ * @param {string[]} names 技能名
+ * @returns {Promise<{ root: string, calls: object[], deps: object }>} 夹具
+ */
+async function removeFixture(names) {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-agents-skills-'));
+  const calls = [];
+  for (const name of names) {
+    await mkdir(join(root, name), { recursive: true });
+    await writeFile(join(root, name, 'SKILL.md'), '# ' + name + '\n', 'utf8');
+  }
+  const { deps } = depsOf({
+    overview: async () => ({ ...overviewOf(names.map((name) => skillOf(name, 'a/b'))), root }),
+    action: async (request) => {
+      calls.push(request);
+      if (request.kind === 'remove') await rm(join(root, request.name), { recursive: true, force: true });
+      return { ok: true, kind: request.kind, command: 'npx -y skills remove', code: 0, durationMs: 1, output: '', summary: '', error: '' };
+    },
+  });
+  return { root, calls, deps };
+}
+
+test('（P3）不带确认标记的删除 POST 只渲染确认页：夹具目录一个字节都没动', async () => {
+  const fixture = await removeFixture(['gone']);
+  try {
+    const handler = (await loadPage()).createPageHandler(fixture.deps);
+    const asked = fakeRes();
+    await handler(fakeReq({
+      method: 'POST',
+      body: 'row=' + encodeURIComponent('remove|a/b|gone') + '&back=' + encodeURIComponent('?tab=skills&check=1'),
+    }), asked);
+
+    assert.equal(asked.status, 200, '渲染确认页，而不是执行删除');
+    assert.match(asked.body, /<html/, '确认页是完整页面');
+    assert.equal(fixture.calls.length, 0, '一个 CLI 动作都没跑');
+    assert.match(asked.body, /<h1>确认删除<\/h1>/);
+    assert.match(asked.body, /技能 <span class="nm">gone<\/span>/, '确认页写明技能名');
+    assert.match(asked.body, /来源 a\/b/, '确认页写明来源');
+    assert.match(asked.body, /\/root\/\.agents\/skills\/gone\/SKILL\.md/, '确认页写明文件路径');
+    assert.match(asked.body, /无法撤销/, '确认页写明后果');
+    assert.match(asked.body, /name="confirm" value="remove"/, '确认按钮带服务端要的标记');
+    assert.match(asked.body, /name="row" value="remove\|a\/b\|gone"/, '确认表单带回原动作');
+    assert.match(asked.body, /name="back" value="\?tab=skills&amp;check=1"/, '确认表单带回原 back');
+    assert.match(asked.body, /href="\/dsh-agents-skills\?tab=skills&amp;check=1"/, '有取消链接');
+    await stat(join(fixture.root, 'gone', 'SKILL.md'));
+
+    const done = fakeRes();
+    await handler(fakeReq({ method: 'POST', body: 'row=' + encodeURIComponent('remove|a/b|gone') + '&confirm=remove' }), done);
+    assert.equal(done.status, 303, '带标记才进删除路径');
+    assert.deepEqual(fixture.calls, [{ kind: 'remove', source: '', name: 'gone', skills: [] }]);
+    await assert.rejects(stat(join(fixture.root, 'gone', 'SKILL.md')), '确认后夹具里的技能目录才真的没了');
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('（P3）批量删除同样先确认：确认页带回 batch/pick，未确认不执行', async () => {
+  const fixture = await removeFixture(['gone', 'other']);
+  try {
+    const handler = (await loadPage()).createPageHandler(fixture.deps);
+    const asked = fakeRes();
+    await handler(fakeReq({
+      method: 'POST',
+      body: 'batch=remove&pick=' + encodeURIComponent('a/b|gone') + '&pick=' + encodeURIComponent('a/b|other'),
+    }), asked);
+    assert.equal(asked.status, 200);
+    assert.equal(fixture.calls.length, 0, '确认之前不删');
+    assert.match(asked.body, /2 个技能/);
+    assert.match(asked.body, /技能 <span class="nm">gone<\/span>/);
+    assert.match(asked.body, /技能 <span class="nm">other<\/span>/);
+    assert.match(asked.body, /name="batch" value="remove"/, '确认表单带回批量动作');
+    assert.equal((asked.body.match(/<input type="hidden" name="pick" value="/g) ?? []).length, 2, '勾选行原样带回');
+    assert.match(asked.body, /name="confirm" value="remove"/);
+    await stat(join(fixture.root, 'gone', 'SKILL.md'));
+
+    const done = fakeRes();
+    await handler(fakeReq({
+      method: 'POST',
+      body: 'batch=remove&confirm=remove&pick=' + encodeURIComponent('a/b|gone') + '&pick=' + encodeURIComponent('a/b|other'),
+    }), done);
+    assert.equal(done.status, 303);
+    assert.equal(fixture.calls.length, 2, 'remove 一次只吃一个名字');
+    await assert.rejects(stat(join(fixture.root, 'other', 'SKILL.md')), '确认后两个都删了');
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('（P3）删除按钮带 data-confirm、不带内联事件；交互层补标记的字段名与服务端一致', async () => {
+  const body = (await renderPage('/dsh-agents-skills?tab=skills&check=1')).body;
+  assert.match(body, /<button class="btn danger sm" type="submit" data-confirm="删除技能 gone？会移除本地技能目录，且不能撤销。" name="row" value="remove\|a\/b\|gone">删除<\/button>/);
+  assert.match(body, /<button class="btn danger sm" type="submit" data-confirm="删除选中的技能？会移除本地技能目录，且不能撤销。" name="batch" value="remove">删除选中<\/button>/);
+  assert.equal(/\son[a-z]+\s*=/i.test(body), false, '不用内联 onclick（CSP 也不允许）');
+  const asset = (await renderPage('/dsh-agents-skills?asset=page-ui.js')).body;
+  assert.match(asset, /getAttribute\('data-confirm'\)/, '按 data-confirm 决定要不要问');
+  assert.match(asset, /mark\.name = 'confirm'; mark\.value = 'remove'/, '补的字段名/取值与服务端 CONFIRM_FIELD/CONFIRM_VALUE 一致');
 });
