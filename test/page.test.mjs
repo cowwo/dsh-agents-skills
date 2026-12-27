@@ -624,7 +624,7 @@ test('订阅仓渲染：installed=0、items 空的组不炸，仓库条与空表
   assert.equal(res.body.includes('undefined'), false);
 });
 
-test('路由接线：插件挂上 /dsh-agents-skills，门禁接的是 connection.requestRejection', async () => {
+test('路由接线：插件挂上 /dsh-agents-skills，auth 要求登录且只放行 owner', async () => {
   const { Context, Service } = requireDsh('@deepseek-ai/cordis');
   const previousHome = process.env.DSH_AGENTS_HOME;
   const home = await mkdtemp(join(tmpdir(), 'dsh-skills-route-'));
@@ -643,23 +643,8 @@ test('路由接线：插件挂上 /dsh-agents-skills，门禁接的是 connectio
       }
     }
 
-    /** 假 connection：记录被问过的请求，并按配置返回拒绝码。 */
-    class FakeConnection extends Service {
-      constructor(ctx) {
-        super(ctx, 'connection');
-        this.seen = [];
-        this.rejection = undefined;
-      }
-
-      requestRejection(request) {
-        this.seen.push(request.headers.host);
-        return this.rejection;
-      }
-    }
-
     const ctx = new Context();
     ctx.plugin(FakeWebServer);
-    ctx.plugin(FakeConnection);
     const { default: GlobalAgentService } = await import(pathToFileURL(join(libDir, 'index.js')).href);
     new GlobalAgentService(ctx, {});
     for (let waited = 0; ctx.get('skillsPanel') === undefined && waited < 200; waited += 1) {
@@ -673,20 +658,19 @@ test('路由接线：插件挂上 /dsh-agents-skills，门禁接的是 connectio
     assert.equal(webServer.routes.length, 1, '必须只注册一条路由');
     assert.equal(webServer.routes[0].kind, 'exact');
     assert.equal(webServer.routes[0].path, '/dsh-agents-skills');
+    assert.equal(webServer.routes[0].auth, 'required', '鉴权必须交给宿主路由（auth: required）');
 
-    // 没登录：connection 说 401 → 路由必须原样返回 401，且不渲染
-    const connection = ctx.get('connection');
-    connection.rejection = 401;
-    const denied = fakeRes();
-    await webServer.routes[0].handler(fakeReq(), denied);
-    assert.equal(denied.status, 401);
-    assert.equal(denied.body.includes('<html'), false);
-    assert.deepEqual(connection.seen, ['localhost:3081'], '门禁拿到的就是原始请求');
+    // 宿主已认证但主体不是 owner（或无 peer）：403，且不渲染
+    for (const peer of [undefined, { principal: { kind: 'guest' } }]) {
+      const denied = fakeRes();
+      await webServer.routes[0].handler(fakeReq(), denied, peer);
+      assert.equal(denied.status, 403);
+      assert.equal(denied.body.includes('<html'), false);
+    }
 
-    // 登录过：正常渲染，并且 overview 里带上了挂载路径（设置页据此显示入口链接）
-    connection.rejection = undefined;
+    // owner：正常渲染，并且 overview 里带上了挂载路径（设置页据此显示入口链接）
     const ok = fakeRes();
-    await webServer.routes[0].handler(fakeReq(), ok);
+    await webServer.routes[0].handler(fakeReq(), ok, { principal: { kind: 'owner' } });
     assert.equal(ok.status, 200);
     assert.match(ok.body, /<title>Agents&amp;Skills/);
     const shadow = ctx.extend({ invocation: { namespace: 'skillsPanel', method: 'overview' } }).get('skillsPanel');
@@ -732,20 +716,8 @@ test('真实接线：POST action=subscribe 写清单 + 顺带检查一次新增�
       }
     }
 
-    /** 假 connection：登录过（不拒绝）。 */
-    class FakeConnection extends Service {
-      constructor(ctx) {
-        super(ctx, 'connection');
-      }
-
-      requestRejection() {
-        return undefined;
-      }
-    }
-
     const ctx = new Context();
     ctx.plugin(FakeWebServer);
-    ctx.plugin(FakeConnection);
     const { default: GlobalAgentService } = await import(pathToFileURL(join(libDir, 'index.js')).href);
     new GlobalAgentService(ctx, {});
     for (let waited = 0; ctx.get('webServer') === undefined || ctx.get('webServer').routes.length === 0; waited += 1) {
@@ -757,7 +729,7 @@ test('真实接线：POST action=subscribe 写清单 + 顺带检查一次新增�
     await ctx.get('webServer').routes[0].handler(fakeReq({
       method: 'POST',
       body: 'action=subscribe&source=' + encodeURIComponent('mattpocock/skills'),
-    }), res);
+    }), res, { principal: { kind: 'owner' } });
 
     assert.equal(res.status, 303);
     const location = decodeURIComponent(res.headers.location);

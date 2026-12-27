@@ -130,8 +130,8 @@
 |---|---|
 | 路径 | 默认 `/dsh-agents-skills`，可用插件行配置 `skillsPagePath` 改（必须是本站绝对路径） |
 | 打开方式 | 经反向代理：`https://<你的域名>/dsh-agents-skills`（多一层代理的密码）；本机：`http://127.0.0.1:3081/dsh-agents-skills` |
-| 门禁 | 路由自己调 `ctx.connection.requestRejection(req)` —— 宿主原话是"Apply Connection's Host/Origin checks and browser authentication to another Web route"，也就是**和聊天界面同一道门**（同一个浏览器 cookie）。拿不到 `connection` 服务时**拒绝**（fail closed） |
-| 为什么必须自己加门禁 | 插件注册的 `exact` 路由**不经过** `/api` 的栅栏。不自己加的话，任何能访问该地址的人都能装/删技能——在"宿主机本地直连"这条路上（不经过反向代理、也就没有代理的密码）尤其危险 |
+| 门禁 | 交给宿主 WebServer 路由鉴权：注册时 `auth: 'required'`（Host/Origin 栅栏 + 浏览器 cookie，**和聊天界面同一道门**），处理器里再校验 `peer.principal.kind === 'owner'` 才放行 |
+| 为什么还要校验 owner | 该页能装/删技能：宿主路由鉴权挡住未登录访问，`peer.principal.kind === 'owner'` 再挡掉非 owner 的已认证主体；两者缺一都不放行 |
 | 少量 JS | 服务端渲染 + 表单 POST 是事实源与无 JS 兜底；额外一个外链的 `client/page-ui.js`（≤200 行、无框架/无构建/无依赖）做 pjax 薄层：拦截站内 GET 链接与 POST 表单，fetch 后局部替换 `<title>`/`<body>`，POST 保持滚动位置、折叠区按 `<summary>` 文本重开，提交按钮加 `.busy` 防连点。响应头带 `Content-Security-Policy: default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`——脚本只放行本站自己 serve 的这一个文件，**内联脚本仍被禁止**（`script-src` 不含 `'unsafe-inline'`）。决策留痕见 `docs/adr/0001-独立页交互层允许少量JS.md` |
 | 转义 | 技能名、说明、正文、搜索关键词全部经 `escapeHtml`；回跳参数只接受本站相对查询串（挡开放重定向） |
 | 参数校验 | 表单字段在进 argv 之前过 `parseSource` / `assertSkillNames` / `assertQuery`：以 `-` 开头的值会被 CLI 当开关（例如 `--all`），一律拒掉 |
